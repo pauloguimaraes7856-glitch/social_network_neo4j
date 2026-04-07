@@ -10,10 +10,10 @@ from typing import List, Optional
 class Database:
     def __init__(self):
         self.driver = GraphDatabase.driver(
-        "bolt://localhost:7687",
-        auth=("neo4j", "password")  # change si besoin
-    )
-    self._create_constraints()
+            "bolt://localhost:7687",
+            auth=("neo4j", "password")
+        )
+        self._create_constraints()
 
     def _create_constraints(self):
         with self.driver.session() as session:
@@ -26,144 +26,106 @@ class Database:
             FOR (u:User) REQUIRE u.username IS UNIQUE
             """)
     
-    def _init_db(self):
-        with self._get_connection() as conn:
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    name TEXT NOT NULL
-                )
-            ''')
-            
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS posts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    content TEXT NOT NULL,
-                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY(user_id) REFERENCES users(id)
-                )
-            ''')
-            
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS followers (
-                    follower_id INTEGER NOT NULL,
-                    followee_id INTEGER NOT NULL,
-                    PRIMARY KEY(follower_id, followee_id),
-                    FOREIGN KEY(follower_id) REFERENCES users(id),
-                    FOREIGN KEY(followee_id) REFERENCES users(id)
-                )
-            ''')
-    
-    def _get_connection(self):
-        return sqlite3.connect(self.db_name)
-    
     # User operations
     def create_user(self, username: str, name: str) -> int:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('INSERT INTO users (username, name) VALUES (?, ?)', (username, name))
-            return cursor.lastrowid
+        with self.driver.session() as session:
+            result = session.run("""
+            CREATE (u:User {username: $username, name: $name})
+            RETURN id(u) as id
+            """, username=username, name=name)
+            return result.single()["id"]
     
     def get_user(self, user_id: int) -> Optional[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT id, username, name FROM users WHERE id = ?', (user_id,))
-            row = cursor.fetchone()
-            return {'id': row[0], 'username': row[1], 'name': row[2]} if row else None
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)
+            WHERE id(u) = $user_id
+            RETURN id(u) as id, u.username as username, u.name as name
+            """, user_id=user_id)
+            record = result.single()
+            return dict(record) if record else None
     
     def get_all_users(self) -> List[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT id, username, name FROM users')
-            return [{'id': row[0], 'username': row[1], 'name': row[2]} for row in cursor.fetchall()]
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)
+            RETURN id(u) as id, u.username as username, u.name as name
+            """)
+            return [dict(record) for record in result]
     
     # Post operations
     def create_post(self, user_id: int, content: str) -> int:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('INSERT INTO posts (user_id, content) VALUES (?, ?)', (user_id, content))
-            return cursor.lastrowid
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)
+            WHERE id(u) = $user_id
+            CREATE (p:Post {content: $content, timestamp: datetime()})
+            CREATE (u)-[:POSTED]->(p)
+            RETURN id(p) as id
+            """, user_id=user_id, content=content)
+            return result.single()["id"]
     
     def get_posts_by_user(self, user_id: int) -> List[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT p.id, p.content, p.timestamp, u.username, u.name 
-                FROM posts p JOIN users u ON p.user_id = u.id 
-                WHERE p.user_id = ?
-                ORDER BY p.timestamp DESC
-            ''', (user_id,))
-            return [{
-                'id': row[0],
-                'content': row[1],
-                'timestamp': row[2],
-                'username': row[3],
-                'name': row[4]
-            } for row in cursor.fetchall()]
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)-[:POSTED]->(p:Post)
+            WHERE id(u) = $user_id
+            RETURN id(p) as id, p.content as content, p.timestamp as timestamp,
+                   u.username as username, u.name as name
+            ORDER BY p.timestamp DESC
+            """, user_id=user_id)
+            return [dict(record) for record in result]
     
     def get_feed(self, user_id: int) -> List[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT p.id, p.content, p.timestamp, u.username, u.name 
-                FROM posts p 
-                JOIN users u ON p.user_id = u.id
-                JOIN followers f ON p.user_id = f.followee_id
-                WHERE f.follower_id = ?
-                ORDER BY p.timestamp DESC
-            ''', (user_id,))
-            return [{
-                'id': row[0],
-                'content': row[1],
-                'timestamp': row[2],
-                'username': row[3],
-                'name': row[4]
-            } for row in cursor.fetchall()]
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)-[:FOLLOWS]->(f:User)-[:POSTED]->(p:Post)
+            WHERE id(u) = $user_id
+            RETURN id(p) as id, p.content as content, p.timestamp as timestamp,
+                   f.username as username, f.name as name
+            ORDER BY p.timestamp DESC
+            """, user_id=user_id)
+            return [dict(record) for record in result]
     
     # Follow operations
     def follow_user(self, follower_id: int, followee_id: int) -> bool:
-        with self._get_connection() as conn:
-            try:
-                conn.execute('INSERT INTO followers (follower_id, followee_id) VALUES (?, ?)', 
-                           (follower_id, followee_id))
-                return True
-            except sqlite3.IntegrityError:
-                return False
+        with self.driver.session() as session:
+            session.run("""
+            MATCH (a:User), (b:User)
+            WHERE id(a) = $follower_id AND id(b) = $followee_id
+            MERGE (a)-[:FOLLOWS]->(b)
+            """, follower_id=follower_id, followee_id=followee_id)
+            return True
     
     def get_followers(self, user_id: int) -> List[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT u.id, u.username, u.name 
-                FROM followers f 
-                JOIN users u ON f.follower_id = u.id
-                WHERE f.followee_id = ?
-            ''', (user_id,))
-            return [{'id': row[0], 'username': row[1], 'name': row[2]} for row in cursor.fetchall()]
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (f:User)-[:FOLLOWS]->(u:User)
+            WHERE id(u) = $user_id
+            RETURN id(f) as id, f.username as username, f.name as name
+            """, user_id=user_id)
+            return [dict(record) for record in result]
     
     def get_following(self, user_id: int) -> List[dict]:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT u.id, u.username, u.name 
-                FROM followers f 
-                JOIN users u ON f.followee_id = u.id
-                WHERE f.follower_id = ?
-            ''', (user_id,))
-            return [{'id': row[0], 'username': row[1], 'name': row[2]} for row in cursor.fetchall()]
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (u:User)-[:FOLLOWS]->(f:User)
+            WHERE id(u) = $user_id
+            RETURN id(f) as id, f.username as username, f.name as name
+            """, user_id=user_id)
+            return [dict(record) for record in result]
 
     def unfollow_user(self, follower_id: int, followee_id: int) -> bool:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute('DELETE FROM followers WHERE follower_id = ? AND followee_id = ?', 
-                        (follower_id, followee_id))
-            return cursor.rowcount > 0
+        with self.driver.session() as session:
+            result = session.run("""
+            MATCH (a:User)-[r:FOLLOWS]->(b:User)
+            WHERE id(a) = $follower_id AND id(b) = $followee_id
+            DELETE r
+            RETURN count(r) as deleted
+            """, follower_id=follower_id, followee_id=followee_id)
+            return result.single()["deleted"] > 0
 
-# ======================
-# Web Application
-# ======================
+
 app = Flask(__name__)
 app.secret_key = 'your_secret_key_here'
 db = Database()
