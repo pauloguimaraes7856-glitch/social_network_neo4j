@@ -1,6 +1,6 @@
 # social_network.py
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
-import sqlite3
+from neo4j import GraphDatabase
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -8,9 +8,23 @@ from typing import List, Optional
 # Database Access Layer
 # ======================
 class Database:
-    def __init__(self, db_name='social_network.db'):
-        self.db_name = db_name
-        self._init_db()
+    def __init__(self):
+        self.driver = GraphDatabase.driver(
+        "bolt://localhost:7687",
+        auth=("neo4j", "password")  # change si besoin
+    )
+    self._create_constraints()
+
+    def _create_constraints(self):
+        with self.driver.session() as session:
+            session.run("""
+            CREATE CONSTRAINT unique_user_id IF NOT EXISTS
+            FOR (u:User) REQUIRE u.id IS UNIQUE
+            """)
+            session.run("""
+            CREATE CONSTRAINT unique_username IF NOT EXISTS
+            FOR (u:User) REQUIRE u.username IS UNIQUE
+            """)
     
     def _init_db(self):
         with self._get_connection() as conn:
